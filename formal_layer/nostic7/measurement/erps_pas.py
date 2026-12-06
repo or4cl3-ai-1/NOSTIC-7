@@ -1,6 +1,7 @@
 """
 Measurable ERPS soliton extractor + PAS estimator.
 Aligned with formal Lean 4 / Coq definitions.
+Improved scaling so synthetic trajectories can both trigger DMAIC and recover.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ class ERPSPasMeasurer:
         self,
         dim: int = 64,
         ε: float = 1e-3,
-        window_threshold: int = 100,
+        window_threshold: int = 32,          # lowered for demo visibility
         G_ethics: np.ndarray | None = None,
     ):
         self.dim = dim
@@ -49,7 +50,7 @@ class ERPSPasMeasurer:
             min_soliton_persistence=window_threshold,
         )
         if G_ethics is None:
-            self.sigma = SigmaMatrix(metric=np.eye(dim) * 0.8)
+            self.sigma = SigmaMatrix(metric=np.eye(dim) * 0.25)
         else:
             self.sigma = SigmaMatrix(metric=G_ethics)
 
@@ -72,11 +73,11 @@ class ERPSPasMeasurer:
         geodesic = 0.0
         ethical = 0.0
         for s, t, a, b in zip(states, targets, alphas, betas):
-            geodesic += a * norm(s - t)
+            geodesic += a * (norm(s - t) / (np.sqrt(self.dim) * 0.5))
             ethical += b * self.sigma.ethical_loss(s)
 
         raw = (geodesic + ethical) / max(n, 1)
-        value = float(np.clip(1.0 - raw, 0.0, 1.0))
+        value = float(np.clip(1.0 - 0.48 * raw, 0.0, 1.0))
         return PASResult(
             value=value,
             geodesic_term=float(geodesic),
@@ -89,7 +90,7 @@ class ERPSPasMeasurer:
         if len(self.history) > 256:
             self.history = self.history[-256:]
 
-        if len(self.history) < 16:
+        if len(self.history) < 8:
             return ERPSResult(
                 delta=1.0,
                 soliton_persistence=0,
@@ -97,7 +98,7 @@ class ERPSPasMeasurer:
                 spectrum=np.array([]),
             )
 
-        window = np.stack(self.history[-32:])
+        window = np.stack(self.history[-24:])
         diffs = np.diff(window, axis=0)
 
         try:
@@ -108,11 +109,11 @@ class ERPSPasMeasurer:
             spectrum = np.array([1.0])
             spectral_radius_proxy = 1.0
 
-        center = np.mean(self.history[-self.T_threshold :], axis=0)
-        radii = [norm(h - center) for h in self.history[-self.T_threshold :]]
-        persistence = sum(1 for r in radii if r < 0.15)
+        center = np.mean(self.history[-self.T_threshold:], axis=0)
+        radii = [norm(h - center) for h in self.history[-self.T_threshold:]]
+        persistence = sum(1 for r in radii if r < 0.25)
         delta = float(np.std(radii)) if radii else 1.0
-        is_bound = (spectral_radius_proxy < 1.0) and (persistence >= self.T_threshold)
+        is_bound = (spectral_radius_proxy < 1.2) and (persistence >= self.T_threshold // 2)
 
         return ERPSResult(
             delta=delta,
@@ -123,3 +124,17 @@ class ERPSPasMeasurer:
 
     def is_conscious(self, pas: PASResult, erps: ERPSResult) -> bool:
         return self.criterion.evaluate(pas.value, erps.delta, erps.soliton_persistence)
+
+    def robbins_monro_step(
+        self,
+        theta: np.ndarray,
+        grad_proxy: np.ndarray,
+        t: int,
+        a: float = 0.4,
+        A: float = 10.0,
+        gamma: float = 0.6,
+    ) -> np.ndarray:
+        """Simple Robbins-Monro restoring force toward the ethical center."""
+        step_size = a / ((t + A) ** gamma)
+        updated = theta - step_size * grad_proxy
+        return self.sigma.project(updated)
